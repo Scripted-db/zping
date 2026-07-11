@@ -154,10 +154,59 @@ fn parse_target(args: *std.process.Args.Iterator) []const u8 {
     _ = args.next();
     const host = args.next();
     if (host == null or args.next() != null) {
-        std.debug.print("usage: zping <ipv4>\n", .{});
+        std.debug.print("usage: zping <host>\n", .{});
         std.process.exit(64);
     }
     return host.?;
+}
+
+const Target = struct {
+    name: []const u8,
+    ip: std.Io.net.Ip4Address,
+};
+
+fn resolve_target(io: Io, host: []const u8) Target {
+    const net = std.Io.net;
+    if (net.IpAddress.parseIp4(host, 0)) |parsed| {
+        return .{ .name = host, .ip = parsed.ip4 };
+    } else |_| {}
+
+    const hostname = net.HostName.init(host) catch {
+        std.debug.print("zping: invalid host name: {s}\n", .{host});
+        std.process.exit(64);
+    };
+
+    var lookup_buffer: [32]net.HostName.LookupResult = undefined;
+    var lookup_queue: Io.Queue(net.HostName.LookupResult) = .init(&lookup_buffer);
+    net.HostName.lookup(hostname, io, &lookup_queue, .{
+        .port = 0,
+        .family = .ip4,
+    }) catch |err| {
+        const msg: []const u8 = switch (err) {
+            error.UnknownHostName, error.NoAddressReturned => "unknown host",
+            else => "name lookup failed",
+        };
+        std.debug.print("zping: {s}: {s}\n", .{ msg, host });
+        std.process.exit(64);
+    };
+
+    var ip: ?net.Ip4Address = null;
+    while (lookup_queue.getOne(io)) |result| {
+        switch (result) {
+            .address => |addr| {
+                if (addr == .ip4 and ip == null) ip = addr.ip4;
+            },
+            .canonical_name => {},
+        }
+    } else |_| {}
+
+    return .{
+        .name = host,
+        .ip = ip orelse {
+            std.debug.print("zping: unknown host: {s}\n", .{host});
+            std.process.exit(64);
+        },
+    };
 }
 
 fn print_stats(out: *Io.Writer, host: []const u8, sent: u32, got_back: u32) !void {
@@ -172,10 +221,7 @@ pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
     const host = parse_target(&args);
-    const addr = std.Io.net.IpAddress.parseIp4(host, 0) catch {
-        std.debug.print("zping: invalid IPv4 address: {s}\n", .{host});
-        std.process.exit(64);
-    };
+    const target = resolve_target(init.io, host);
 
     setup_ctrl_c();
 
@@ -190,7 +236,7 @@ pub fn main(init: std.process.Init) !void {
 
     const dest = c.sockaddr.in{
         .port = 0,
-        .addr = @as(u32, @bitCast(addr.ip4.bytes)),
+        .addr = @as(u32, @bitCast(target.ip.bytes)),
     };
     const our_id: u16 = @truncate(@as(u32, @bitCast(c.getpid())));
 
@@ -199,7 +245,14 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout.interface;
     defer out.flush() catch {};
 
-    try out.print("PING {s}: {d} data bytes\n", .{ host, settings.packet_bytes });
+    var ip_buf: [15]u8 = undefined;
+    const b = target.ip.bytes;
+    const ip_text = std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch unreachable;
+    if (std.mem.eql(u8, target.name, ip_text)) {
+        try out.print("PING {s}: {d} data bytes\n", .{ target.name, settings.packet_bytes });
+    } else {
+        try out.print("PING {s} ({s}): {d} data bytes\n", .{ target.name, ip_text, settings.packet_bytes });
+    }
 
     var sent: u32 = 0;
     var got_back: u32 = 0;
@@ -215,7 +268,7 @@ pub fn main(init: std.process.Init) !void {
         if (res) |rtt| {
             got_back += 1;
             try out.print("{d} bytes from {s}: icmp_seq={d} time={d:.1} ms\n", .{
-                settings.packet_bytes, host, seq, ns_to_ms(rtt),
+                settings.packet_bytes, ip_text, seq, ns_to_ms(rtt),
             });
         } else |err| switch (err) {
             PingError.RequestTimeout => try out.print("Request timeout for icmp_seq {d}\n", .{seq}),
@@ -225,7 +278,7 @@ pub fn main(init: std.process.Init) !void {
         wait_a_sec();
     }
 
-    try print_stats(out, host, sent, got_back);
+    try print_stats(out, target.name, sent, got_back);
 }
 
 // checksum wrong = kernel drops it or we never match the reply.

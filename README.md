@@ -11,7 +11,7 @@ zig build
 ./zig-out/bin/zping 127.0.0.1
 ```
 
-## wanna just use it via `zping <ip>`?
+## wanna just use it via `zping <host>`?
 
 Put it on your PATH so you can just run `zping`:
 
@@ -43,7 +43,6 @@ zig build test
 
 ## What it doesnt do compared to `ping`
 
-- hostnames / DNS
 - `-c`, `-i`, `-t` flags
 - IPv6
 
