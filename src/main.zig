@@ -3,11 +3,10 @@ const c = std.c;
 const mem = std.mem;
 const posix = std.posix;
 const Io = std.Io;
+const net = std.Io.net;
 
-const settings = struct {
-    const packet_bytes = 64;
-    const timeout_ms = 1000;
-};
+const packet_bytes = 64;
+const timeout_ms = 1000;
 
 const PingError = error{
     RequestTimeout,
@@ -46,10 +45,6 @@ fn now_ns() u64 {
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 }
 
-fn ns_to_ms(ns: u64) f64 {
-    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
-}
-
 fn icmp_checksum(bytes: []const u8) u16 {
     var total: u32 = 0;
     var i: usize = 0;
@@ -61,115 +56,35 @@ fn icmp_checksum(bytes: []const u8) u16 {
     return @truncate(~total);
 }
 
-fn make_echo_packet(our_id: u16, seq: u16, out: *[settings.packet_bytes]u8) void {
+fn make_echo_packet(our_id: u16, seq: u16, out: *[packet_bytes]u8) void {
     out[0] = 8;
     @memset(out[1..], 0);
     mem.writeInt(u16, out[4..6], our_id, .big);
     mem.writeInt(u16, out[6..8], seq, .big);
-    mem.writeInt(u16, out[2..4], icmp_checksum(out[0..settings.packet_bytes]), .big);
+    mem.writeInt(u16, out[2..4], icmp_checksum(out[0..packet_bytes]), .big);
 }
 
-// so recv buffer is either raw icmp or ip+icmp depending on socket type
-fn icmp_part(raw: []const u8) []const u8 {
-    const looks_like_ip = raw.len >= 20 and (raw[0] >> 4) == 4;
-    if (!looks_like_ip) return raw;
-
-    const skip = (@as(usize, raw[0] & 0x0f)) * 4;
-    if (raw.len < skip + 8) return &.{};
-    return raw[skip..];
+fn looks_like_ours(raw: []const u8, seq: u16) bool {
+    return raw.len >= 8 and raw[0] == 0 and raw[1] == 0 and
+        mem.readInt(u16, raw[6..8], .big) == seq;
 }
 
-fn looks_like_ours(raw: []const u8, our_id: u16, seq: u16, dgram: bool) bool {
-    const icmp = icmp_part(raw);
-    if (icmp.len < 8) return false;
-    if (icmp[0] != 0 or icmp[1] != 0) return false;
-    if (!dgram and mem.readInt(u16, icmp[4..6], .big) != our_id) return false;
-    return mem.readInt(u16, icmp[6..8], .big) == seq;
+fn usage() noreturn {
+    std.debug.print("usage: zping <host>\n", .{});
+    std.process.exit(64);
 }
 
-const Socket = struct {
-    fd: c.fd_t,
-    dgram: bool,
-};
-
-fn open_sock() !Socket {
-    // dgram icmp socket works without caps on some setups ig, so try that first
-    const kinds = [_]struct { kind: c_uint, dgram: bool }{
-        .{ .kind = c.SOCK.DGRAM, .dgram = true },
-        .{ .kind = c.SOCK.RAW, .dgram = false },
-    };
-    for (kinds, 0..) |k, i| {
-        const fd = c.socket(c.AF.INET, k.kind, c.IPPROTO.ICMP);
-        switch (c.errno(fd)) {
-            .SUCCESS => return .{ .fd = fd, .dgram = k.dgram },
-            .PERM, .ACCES => if (i == kinds.len - 1) return PingError.PermissionDenied,
-            else => |err| return posix.unexpectedErrno(err),
-        }
-    }
-    unreachable;
-}
-
-fn ping_once(
-    sock: Socket,
-    dest: *const c.sockaddr.in,
-    our_id: u16,
-    seq: u16,
-    out: *[settings.packet_bytes]u8,
-    inbox: *[512]u8,
-) !u64 {
-    make_echo_packet(our_id, seq, out);
-
-    const t0 = now_ns();
-    const wrote = c.sendto(sock.fd, out, out.len, 0, @ptrCast(dest), @sizeOf(c.sockaddr.in));
-    switch (c.errno(wrote)) {
-        .SUCCESS => {},
+fn open_sock() !c.fd_t {
+    const fd = c.socket(c.AF.INET, c.SOCK.DGRAM, c.IPPROTO.ICMP);
+    switch (c.errno(fd)) {
+        .SUCCESS => return fd,
+        .PERM, .ACCES => return PingError.PermissionDenied,
         else => |err| return posix.unexpectedErrno(err),
     }
-
-    const until = t0 + settings.timeout_ms * std.time.ns_per_ms;
-    while (now_ns() < until) {
-        const left: i32 = @intCast((until - now_ns()) / std.time.ns_per_ms);
-        if (left <= 0) return PingError.RequestTimeout;
-
-        var pollers = [_]posix.pollfd{.{ .fd = sock.fd, .events = posix.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&pollers, left) == 0) return PingError.RequestTimeout;
-
-        var from: c.sockaddr = undefined;
-        var from_len: c.socklen_t = @sizeOf(c.sockaddr);
-        const got = c.recvfrom(sock.fd, inbox, inbox.len, 0, &from, &from_len);
-        switch (c.errno(got)) {
-            .SUCCESS => {},
-            else => |err| return posix.unexpectedErrno(err),
-        }
-
-        if (looks_like_ours(inbox[0..@intCast(got)], our_id, seq, sock.dgram)) {
-            return now_ns() - t0;
-        }
-    }
-
-    return PingError.RequestTimeout;
 }
 
-fn parse_target(args: *std.process.Args.Iterator) []const u8 {
-    _ = args.next();
-    const host = args.next();
-    if (host == null or args.next() != null) {
-        std.debug.print("usage: zping <host>\n", .{});
-        std.process.exit(64);
-    }
-    return host.?;
-}
-
-const Target = struct {
-    name: []const u8,
-    ip: std.Io.net.Ip4Address,
-};
-
-fn resolve_target(io: Io, host: []const u8) Target {
-    const net = std.Io.net;
-    if (net.IpAddress.parseIp4(host, 0)) |parsed| {
-        return .{ .name = host, .ip = parsed.ip4 };
-    } else |_| {}
+fn resolve_target(io: Io, host: []const u8) net.Ip4Address {
+    if (net.IpAddress.parseIp4(host, 0)) |parsed| return parsed.ip4 else |_| {}
 
     const hostname = net.HostName.init(host) catch {
         std.debug.print("zping: invalid host name: {s}\n", .{host});
@@ -193,36 +108,69 @@ fn resolve_target(io: Io, host: []const u8) Target {
     var ip: ?net.Ip4Address = null;
     while (lookup_queue.getOne(io)) |result| {
         switch (result) {
-            .address => |addr| {
-                if (addr == .ip4 and ip == null) ip = addr.ip4;
+            .address => |addr| switch (addr) {
+                .ip4 => |a| ip = ip orelse a,
+                else => {},
             },
             .canonical_name => {},
         }
     } else |_| {}
 
-    return .{
-        .name = host,
-        .ip = ip orelse {
-            std.debug.print("zping: unknown host: {s}\n", .{host});
-            std.process.exit(64);
-        },
+    return ip orelse {
+        std.debug.print("zping: unknown host: {s}\n", .{host});
+        std.process.exit(64);
     };
 }
 
-fn print_stats(out: *Io.Writer, host: []const u8, sent: u32, got_back: u32) !void {
-    const loss_pct = if (sent == 0) 0 else (@as(f64, @floatFromInt(sent - got_back)) / @as(f64, @floatFromInt(sent))) * 100;
-    try out.print("\n=-= {s} ping statistics =-=\n", .{host});
-    try out.print("{d} packets transmitted, {d} packets received, {d:.1}% packet loss\n", .{
-        sent, got_back, loss_pct,
-    });
+fn ping_once(
+    fd: c.fd_t,
+    dest: *const c.sockaddr.in,
+    our_id: u16,
+    seq: u16,
+    out: *[packet_bytes]u8,
+    inbox: *[512]u8,
+) !u64 {
+    make_echo_packet(our_id, seq, out);
+
+    const t0 = now_ns();
+    const wrote = c.sendto(fd, out, out.len, 0, @ptrCast(dest), @sizeOf(c.sockaddr.in));
+    switch (c.errno(wrote)) {
+        .SUCCESS => {},
+        else => |err| return posix.unexpectedErrno(err),
+    }
+
+    const until = t0 + timeout_ms * std.time.ns_per_ms;
+    while (now_ns() < until) {
+        const left: i32 = @intCast((until - now_ns()) / std.time.ns_per_ms);
+        if (left <= 0) return PingError.RequestTimeout;
+
+        var pollers = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&pollers, left) == 0) return PingError.RequestTimeout;
+
+        var from: c.sockaddr = undefined;
+        var from_len: c.socklen_t = @sizeOf(c.sockaddr);
+        const got = c.recvfrom(fd, inbox, inbox.len, 0, &from, &from_len);
+        switch (c.errno(got)) {
+            .SUCCESS => {},
+            else => |err| return posix.unexpectedErrno(err),
+        }
+
+        if (looks_like_ours(inbox[0..@intCast(got)], seq)) {
+            return now_ns() - t0;
+        }
+    }
+
+    return PingError.RequestTimeout;
 }
 
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
-    const host = parse_target(&args);
-    const target = resolve_target(init.io, host);
+    _ = args.next();
+    const host = args.next() orelse usage();
+    if (args.next() != null) usage();
 
+    const ip = resolve_target(init.io, host);
     setup_ctrl_c();
 
     const sock = open_sock() catch |err| {
@@ -232,11 +180,11 @@ pub fn main(init: std.process.Init) !void {
         }
         return err;
     };
-    defer _ = c.close(sock.fd);
+    defer _ = c.close(sock);
 
     const dest = c.sockaddr.in{
         .port = 0,
-        .addr = @as(u32, @bitCast(target.ip.bytes)),
+        .addr = @as(u32, @bitCast(ip.bytes)),
     };
     const our_id: u16 = @truncate(@as(u32, @bitCast(c.getpid())));
 
@@ -246,18 +194,18 @@ pub fn main(init: std.process.Init) !void {
     defer out.flush() catch {};
 
     var ip_buf: [15]u8 = undefined;
-    const b = target.ip.bytes;
+    const b = ip.bytes;
     const ip_text = std.fmt.bufPrint(&ip_buf, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch unreachable;
-    if (std.mem.eql(u8, target.name, ip_text)) {
-        try out.print("PING {s}: {d} data bytes\n", .{ target.name, settings.packet_bytes });
+    if (std.mem.eql(u8, host, ip_text)) {
+        try out.print("PING {s}: {d} data bytes\n", .{ host, packet_bytes });
     } else {
-        try out.print("PING {s} ({s}): {d} data bytes\n", .{ target.name, ip_text, settings.packet_bytes });
+        try out.print("PING {s} ({s}): {d} data bytes\n", .{ host, ip_text, packet_bytes });
     }
 
     var sent: u32 = 0;
     var got_back: u32 = 0;
     var seq: u16 = 0;
-    var packet: [settings.packet_bytes]u8 = undefined;
+    var packet: [packet_bytes]u8 = undefined;
     var inbox: [512]u8 = undefined;
 
     while (!bailing.load(.acquire)) {
@@ -268,7 +216,7 @@ pub fn main(init: std.process.Init) !void {
         if (res) |rtt| {
             got_back += 1;
             try out.print("{d} bytes from {s}: icmp_seq={d} time={d:.1} ms\n", .{
-                settings.packet_bytes, ip_text, seq, ns_to_ms(rtt),
+                packet_bytes, ip_text, seq, @as(f64, @floatFromInt(rtt)) / std.time.ns_per_ms,
             });
         } else |err| switch (err) {
             PingError.RequestTimeout => try out.print("Request timeout for icmp_seq {d}\n", .{seq}),
@@ -278,7 +226,11 @@ pub fn main(init: std.process.Init) !void {
         wait_a_sec();
     }
 
-    try print_stats(out, target.name, sent, got_back);
+    const loss_pct = if (sent == 0) 0 else (@as(f64, @floatFromInt(sent - got_back)) / @as(f64, @floatFromInt(sent))) * 100;
+    try out.print("\n=-= {s} ping statistics =-=\n", .{host});
+    try out.print("{d} packets transmitted, {d} packets received, {d:.1}% packet loss\n", .{
+        sent, got_back, loss_pct,
+    });
 }
 
 // checksum wrong = kernel drops it or we never match the reply.
